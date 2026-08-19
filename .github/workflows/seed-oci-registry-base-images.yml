@@ -1,0 +1,120 @@
+name: Seed OCI registry base images
+
+# ONE-OFF. Copies the `macos-tahoe-xcode` base images from GHCR into the
+# Tuist OCI registry, which has never held them.
+#
+# The image workflows were switched to push and clone via
+# `${{ vars.OCI_REGISTRY_HOST }}` in #12413, but the last base image
+# actually published went to `ghcr.io/tuist/macos-tahoe-xcode` on
+# 2026-07-14, before that switch. Nothing has repopulated the new
+# registry since, so `runner-image.yml` and `xcresult-processor-image.yml`
+# both fail cloning their base with a 404 MANIFEST_UNKNOWN even though
+# their login, DNS and credentials are all fine.
+#
+# This is a registry-to-registry copy of the exact images already in
+# production use, not a rebuild. Rebuilding through
+# `macos-xcode-image.yml` would re-download each .xip and spend ~30
+# minutes per version to produce the same bytes.
+#
+# Deliberately NOT on `workflow_dispatch` and deliberately not merged to
+# main: a `workflow_dispatch` workflow is only dispatchable once it
+# exists on the default branch, whereas a `push` trigger fires from the
+# branch itself. So this file lives only on its own branch, runs on
+# push, and the branch is deleted afterwards. Nothing one-off lands in
+# main.
+on:
+  push:
+    branches:
+      - ops/seed-oci-registry-base-images
+
+concurrency:
+  group: seed-oci-registry-base-images
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  seed:
+    # One tag at a time, so this leaves the second builder free for
+    # ordinary CI instead of occupying the whole two-host fleet for the
+    # length of a ~300 GB copy. fail-fast is off because the tags are
+    # independent: a flaky upload on one must not cancel the rest.
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        tag:
+          - 26-6
+          - 26-5
+          - 26-4-1
+          - 26-3
+          - 26-0-1
+    runs-on: [self-hosted, macos, bare-metal, vm-image-builder]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # crane streams blobs rather than materialising the whole image,
+      # but these are ~60 GB each and the Tart cache on a builder is
+      # already sized to fill the disk, so reclaim first for headroom.
+      - uses: ./.github/actions/reclaim-tart-disk
+
+      - name: Log in to the Tuist OCI registry
+        uses: ./.github/actions/oci-registry-login
+        with:
+          host: ${{ vars.OCI_REGISTRY_HOST }}
+          vault: ${{ vars.OCI_REGISTRY_OP_VAULT }}
+          op-service-account-token: ${{ secrets.CACHE_OP_SERVICE_ACCOUNT_TOKEN }}
+
+      # The source is public today, but authenticating costs nothing and
+      # keeps the copy working if that ever changes, and it lifts the
+      # anonymous pull rate limit for a 5 x 60 GB read.
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | crane auth login ghcr.io --username tuist-bot --password-stdin
+
+      - name: Copy macos-tahoe-xcode:${{ matrix.tag }}
+        env:
+          TAG: ${{ matrix.tag }}
+          DEST_HOST: ${{ vars.OCI_REGISTRY_HOST }}
+        run: |
+          set -euo pipefail
+          SRC="ghcr.io/tuist/macos-tahoe-xcode:${TAG}"
+          DST="${DEST_HOST}/macos-tahoe-xcode:${TAG}"
+
+          src_digest="$(crane digest "$SRC")"
+          echo "source ${SRC} is ${src_digest}"
+
+          # Idempotent: a re-run after a partial matrix must not re-push
+          # 60 GB for tags that already arrived intact.
+          if dst_digest="$(crane digest "$DST" 2>/dev/null)" && [ "$dst_digest" = "$src_digest" ]; then
+            echo "${DST} already present at ${dst_digest}, skipping"
+            exit 0
+          fi
+
+          # Same failure shape the tart-push action exists for: uploads
+          # this size fail partway often enough that a single attempt is
+          # not a meaningful test of whether the copy works. crane
+          # resumes from what the registry already has, so attempts
+          # accumulate instead of starting over.
+          for attempt in 1 2 3 4 5; do
+            if crane copy "$SRC" "$DST"; then
+              echo "copied on attempt ${attempt}"
+              break
+            fi
+            if [ "$attempt" = 5 ]; then
+              echo "::error::copying ${SRC} to ${DST} failed after ${attempt} attempts"
+              exit 1
+            fi
+            sleep $(( attempt * 30 ))
+          done
+
+          dst_digest="$(crane digest "$DST")"
+          if [ "$dst_digest" != "$src_digest" ]; then
+            echo "::error::digest mismatch for ${TAG}: source ${src_digest}, destination ${dst_digest}"
+            exit 1
+          fi
+          echo "verified ${DST} at ${dst_digest}"
