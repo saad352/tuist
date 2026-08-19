@@ -126,9 +126,17 @@ jobs:
       # memory limit sized on the premise that "a push runs several
       # concurrently". Four in-flight 64 MB parts is 256 MiB, well
       # inside 2Gi and far above the 165Mi observed.
+      # 90 minutes could not fit this transfer and silently guaranteed
+      # failure. Measured: the wire holds a steady 6.36 MB/s and one
+      # image is ~55 GB on the wire, so a push needs ~145 minutes. The
+      # earlier estimate of ~40 was wrong because tart's progress
+      # percentage tracks the 68 GB disk rather than bytes sent, and the
+      # sparse early regions compress to nearly nothing (15% in 32
+      # seconds), which makes the first samples look several times
+      # faster than the transfer really is.
       - name: Push macos-tahoe-xcode:${{ matrix.tag }} to the Tuist registry
         if: steps.pull.outputs.skip != 'true'
-        timeout-minutes: 90
+        timeout-minutes: 240
         env:
           TART_NO_AUTO_PRUNE: "1"
         uses: ./.github/actions/tart-push
