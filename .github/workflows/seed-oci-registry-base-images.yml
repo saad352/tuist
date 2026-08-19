@@ -11,10 +11,10 @@ name: Seed OCI registry base images
 # both fail cloning their base with a 404 MANIFEST_UNKNOWN even though
 # their login, DNS and credentials are all fine.
 #
-# This is a registry-to-registry copy of the exact images already in
-# production use, not a rebuild. Rebuilding through
-# `macos-xcode-image.yml` would re-download each .xip and spend ~30
-# minutes per version to produce the same bytes.
+# This copies the exact images already in production use rather than
+# rebuilding them. Rebuilding through `macos-xcode-image.yml` would
+# re-download each .xip and spend ~30 minutes per version to produce
+# the same bytes.
 #
 # Deliberately NOT on `workflow_dispatch` and deliberately not merged to
 # main: a `workflow_dispatch` workflow is only dispatchable once it
@@ -56,9 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # crane streams blobs rather than materialising the whole image,
-      # but these are ~60 GB each and the Tart cache on a builder is
-      # already sized to fill the disk, so reclaim first for headroom.
+      # Each image lands on local disk before being pushed on (see the
+      # comment on the pull step), and they are ~60 GB each while the
+      # Tart cache is already sized to fill the disk, so reclaim first.
       - uses: ./.github/actions/reclaim-tart-disk
 
       - name: Log in to the Tuist OCI registry
@@ -68,53 +68,72 @@ jobs:
           vault: ${{ vars.OCI_REGISTRY_OP_VAULT }}
           op-service-account-token: ${{ secrets.CACHE_OP_SERVICE_ACCOUNT_TOKEN }}
 
-      # The source is public today, but authenticating costs nothing and
-      # keeps the copy working if that ever changes, and it lifts the
-      # anonymous pull rate limit for a 5 x 60 GB read.
+      # tart reads ~/.docker/config.json through the Docker
+      # credential-helper protocol, so this login also authorises the
+      # pull below. The source is public today, but authenticating
+      # lifts the anonymous rate limit for a 5 x 60 GB read.
       - name: Log in to GHCR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GH_TOKEN" | crane auth login ghcr.io --username tuist-bot --password-stdin
 
-      - name: Copy macos-tahoe-xcode:${{ matrix.tag }}
+      # Deliberately NOT `crane copy`. Measured on this registry: crane
+      # streams the blob as chunked PATCHes, and the registry cannot
+      # resolve the resulting upload session against its S3 backend --
+      # it fails with `RANGE_INVALID: invalid content range` on the
+      # client and, in the registry log, `error resolving upload:
+      # s3aws: Path not found: .../_uploads/<uuid>/data`. Retrying does
+      # not help; all 5 attempts failed identically on a healthy host.
+      #
+      # tart is the push path these images already use in
+      # macos-xcode-image.yml, and its 64 MB chunks line up exactly
+      # with the registry's REGISTRY_STORAGE_S3_CHUNKSIZE (67108864),
+      # which is what keeps the multipart parts whole. The cost is that
+      # the image round-trips through local disk instead of streaming
+      # registry to registry.
+      #
+      # Note this re-chunks: the copy is byte-identical as a VM image
+      # but its manifest digest will NOT match the GHCR one, so
+      # presence is the only sound idempotency check here, not digest
+      # equality.
+      - name: Pull macos-tahoe-xcode:${{ matrix.tag }} from GHCR
+        id: pull
         env:
           TAG: ${{ matrix.tag }}
           DEST_HOST: ${{ vars.OCI_REGISTRY_HOST }}
         run: |
           set -euo pipefail
-          SRC="ghcr.io/tuist/macos-tahoe-xcode:${TAG}"
           DST="${DEST_HOST}/macos-tahoe-xcode:${TAG}"
-
-          src_digest="$(crane digest "$SRC")"
-          echo "source ${SRC} is ${src_digest}"
-
-          # Idempotent: a re-run after a partial matrix must not re-push
-          # 60 GB for tags that already arrived intact.
-          if dst_digest="$(crane digest "$DST" 2>/dev/null)" && [ "$dst_digest" = "$src_digest" ]; then
-            echo "${DST} already present at ${dst_digest}, skipping"
+          if crane manifest "$DST" >/dev/null 2>&1; then
+            echo "${DST} already present, skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          tart clone "ghcr.io/tuist/macos-tahoe-xcode:${TAG}" "seed-${TAG}"
 
-          # Same failure shape the tart-push action exists for: uploads
-          # this size fail partway often enough that a single attempt is
-          # not a meaningful test of whether the copy works. crane
-          # resumes from what the registry already has, so attempts
-          # accumulate instead of starting over.
-          for attempt in 1 2 3 4 5; do
-            if crane copy "$SRC" "$DST"; then
-              echo "copied on attempt ${attempt}"
-              break
-            fi
-            if [ "$attempt" = 5 ]; then
-              echo "::error::copying ${SRC} to ${DST} failed after ${attempt} attempts"
-              exit 1
-            fi
-            sleep $(( attempt * 30 ))
-          done
+      - name: Push macos-tahoe-xcode:${{ matrix.tag }} to the Tuist registry
+        if: steps.pull.outputs.skip != 'true'
+        timeout-minutes: 90
+        env:
+          TART_NO_AUTO_PRUNE: "1"
+        uses: ./.github/actions/tart-push
+        with:
+          local-name: seed-${{ matrix.tag }}
+          remote-names: ${{ vars.OCI_REGISTRY_HOST }}/macos-tahoe-xcode:${{ matrix.tag }}
+          chunk-size: "64"
 
-          dst_digest="$(crane digest "$DST")"
-          if [ "$dst_digest" != "$src_digest" ]; then
-            echo "::error::digest mismatch for ${TAG}: source ${src_digest}, destination ${dst_digest}"
-            exit 1
-          fi
-          echo "verified ${DST} at ${dst_digest}"
+      - name: Verify ${{ matrix.tag }} is present
+        if: steps.pull.outputs.skip != 'true'
+        env:
+          TAG: ${{ matrix.tag }}
+          DEST_HOST: ${{ vars.OCI_REGISTRY_HOST }}
+        run: |
+          set -euo pipefail
+          DST="${DEST_HOST}/macos-tahoe-xcode:${TAG}"
+          digest="$(crane digest "$DST")"
+          echo "verified ${DST} at ${digest}"
+
+      - name: Cleanup
+        if: always()
+        run: tart delete "seed-${{ matrix.tag }}" 2>/dev/null || true
