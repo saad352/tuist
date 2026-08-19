@@ -112,6 +112,20 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
           tart clone "ghcr.io/tuist/macos-tahoe-xcode:${TAG}" "seed-${TAG}"
 
+      # concurrency 4, against the action's default of 1. Measured on
+      # this registry at the default: 3.2 MB/s sustained over a direct
+      # tailnet path, with each 64 MB chunk a ~20s round-trip and only
+      # one ever in flight, while the registry container sat at 43m CPU
+      # of its 2000m limit and 165Mi of its 2Gi. Nothing was saturated
+      # except request latency, and that pace put a single image at
+      # ~80 minutes.
+      #
+      # The default of 1 is a GHCR-era choice that was never revisited:
+      # GHCR rate-limited request volume, so serialising was the right
+      # call there. This registry is provisioned for the opposite, its
+      # memory limit sized on the premise that "a push runs several
+      # concurrently". Four in-flight 64 MB parts is 256 MiB, well
+      # inside 2Gi and far above the 165Mi observed.
       - name: Push macos-tahoe-xcode:${{ matrix.tag }} to the Tuist registry
         if: steps.pull.outputs.skip != 'true'
         timeout-minutes: 90
@@ -122,6 +136,7 @@ jobs:
           local-name: seed-${{ matrix.tag }}
           remote-names: ${{ vars.OCI_REGISTRY_HOST }}/macos-tahoe-xcode:${{ matrix.tag }}
           chunk-size: "64"
+          concurrency: "4"
 
       - name: Verify ${{ matrix.tag }} is present
         if: steps.pull.outputs.skip != 'true'
